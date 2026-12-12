@@ -1,0 +1,15 @@
+# Build artifacts & binaries
+/build/
+/server
+/client
+*.o
+*.a
+
+# Runtime outputs
+*.ppm
+*.log
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/

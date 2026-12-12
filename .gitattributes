@@ -1,0 +1,6 @@
+# Enforce Unix LF line endings across platforms (critical for Linux Makefile & C source)
+* text=auto eol=lf
+Makefile text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.md text eol=lf
