@@ -87,10 +87,16 @@ make clean && make
 
 ### Terminal 3 — Multi-Scale AI Concurrency Benchmark (`20` / `100` / `1000` / `2000` Bots)
 ```bash
-./client 127.0.0.1 8888 --stress 20   --duration 15
-./client 127.0.0.1 8888 --stress 100  --duration 15
-./client 127.0.0.1 8888 --stress 1000 --duration 15
-./client 127.0.0.1 8888 --stress 2000 --duration 15
+# Default visual pace (80 ms/step — smooth real-time territory expansion):
+./client 127.0.0.1 8888 --stress 20   --duration 15 --delay 80
+./client 127.0.0.1 8888 --stress 100  --duration 15 --delay 80
+./client 127.0.0.1 8888 --stress 1000 --duration 15 --delay 80
+./client 127.0.0.1 8888 --stress 2000 --duration 15 --delay 80
+
+# Custom speed tuning:
+#   --delay 150   -> Slower movement for observing individual AI trajectories
+#   --delay 10    -> Fast high-pressure battle
+#   --fast        -> Unthrottled max-load stress test (equivalent to --delay 0)
 ```
 *Each bot independently runs an opening random walk followed by 8-direction weighted local-radar scoring (`blank` vs. `enemy` vs. `friendly` territory), outputting **Throughput (TPS)**, **Success / Failure Rate (%)**, **Avg / P50 / P95 / P99 Latency (ms)**, and verifying `Sum == 250,000 [PASS: 100% ACID CONSISTENT]`.*
 

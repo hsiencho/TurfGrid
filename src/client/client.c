@@ -91,8 +91,11 @@ int run_security_test(const char *host, int port) {
 static void print_usage(const char *prog) {
     printf("Usage:\n");
     printf("  Interactive TUI : %s <host> <port> [--name NAME] [--team red|blue|yellow|green]\n", prog);
-    printf("  AI Stress Test  : %s <host> <port> --stress <20|100|1000|2000> [--duration <sec>] [--fast]\n", prog);
+    printf("  AI Stress Test  : %s <host> <port> --stress <20|100|1000|2000> [--duration <sec>] [--delay <ms>] [--fast]\n", prog);
     printf("  Security Proof  : %s <host> <port> --test-security\n", prog);
+    printf("\nOptions:\n");
+    printf("  --delay <ms>    : AI move interval in milliseconds (default: 80 ms; 0 = max load)\n");
+    printf("  --fast          : Shorthand for --delay 0 (unthrottled maximum throughput)\n");
 }
 
 int main(int argc, char *argv[]) {
@@ -114,7 +117,7 @@ int main(int argc, char *argv[]) {
     uint8_t     team        = 0;
     int         stress_bots = 0;
     int         duration    = 15;
-    int         unthrottled = 0;
+    int         delay_ms    = 80;
     int         sec_test    = 0;
 
     for (int i = arg_idx; i < argc; i++) {
@@ -129,8 +132,12 @@ int main(int argc, char *argv[]) {
                 stress_bots = 100;
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "--delay") == 0 || strcmp(argv[i], "--speed") == 0) &&
+                   i + 1 < argc) {
+            delay_ms = atoi(argv[++i]);
+            if (delay_ms < 0) delay_ms = 0;
         } else if (strcmp(argv[i], "--fast") == 0) {
-            unthrottled = 1;
+            delay_ms = 0;
         } else if (strcmp(argv[i], "--test-security") == 0) {
             sec_test = 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -143,7 +150,7 @@ int main(int argc, char *argv[]) {
         return run_security_test(host, port);
     }
     if (stress_bots > 0) {
-        return run_stress_test(host, port, stress_bots, duration, unthrottled);
+        return run_stress_test(host, port, stress_bots, duration, delay_ms);
     }
     return run_interactive_ui(host, port, name, team);
 }

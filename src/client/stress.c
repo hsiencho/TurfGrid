@@ -36,7 +36,7 @@ typedef struct {
     const char *host;
     int        port;
     int        duration_sec;
-    int        unthrottled;
+    int        delay_ms;
     StartGate  *gate;
 
     /* Per-thread metrics (Lock-free during execution) */
@@ -49,6 +49,14 @@ typedef struct {
     double    *samples_ms;
     size_t     sample_count;
 } BotThreadArg;
+
+static void sleep_ms(int ms) {
+    if (ms <= 0) return;
+    struct timespec req;
+    req.tv_sec  = ms / 1000;
+    req.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&req, NULL);
+}
 
 static double now_precise_ms(void) {
     struct timespec ts;
@@ -85,6 +93,7 @@ static void choose_ai_move(int thread_id, int cur_x, int cur_y,
                            int has_radar,
                            const uint8_t dir_empty[RADAR_DIRS],
                            const uint8_t dir_enemy[RADAR_DIRS],
+                           int delay_ms,
                            unsigned int *rng,
                            int *out_dx, int *out_dy) {
     /* Role specialization per bot: Explorer / Raider / Balanced */
@@ -148,7 +157,8 @@ static void choose_ai_move(int thread_id, int cur_x, int cur_y,
     }
 
     *cur_dir = chosen_dir;
-    int step = 2 + (int)(rand_r(rng) % 2); /* 2..3 tiles (within MAX_STEP_DELTA) */
+    int step = (delay_ms >= 20) ? (1 + (int)(rand_r(rng) % 2))
+                                : (2 + (int)(rand_r(rng) % 2));
     *out_dx  = AI_DX[chosen_dir] * step;
     *out_dy  = AI_DY[chosen_dir] * step;
 }
@@ -217,7 +227,7 @@ static void *bot_worker_thread(void *arg) {
         int dx = 0, dy = 0;
         choose_ai_move(bot->thread_id, cur_x, cur_y, &cur_dir,
                        step_idx++, scatter_steps, has_radar,
-                       dir_empty, dir_enemy, &rng, &dx, &dy);
+                       dir_empty, dir_enemy, bot->delay_ms, &rng, &dx, &dy);
 
         PayloadMovePaint mreq;
         mreq.dx           = (int8_t)dx;
@@ -251,8 +261,8 @@ static void *bot_worker_thread(void *arg) {
             break;
         }
 
-        if (!bot->unthrottled) {
-            usleep(2000); /* 2ms pacing keeps CPU/UI responsive across 20..2000 threads */
+        if (bot->delay_ms > 0) {
+            sleep_ms(bot->delay_ms);
         }
     }
 
@@ -261,17 +271,21 @@ static void *bot_worker_thread(void *arg) {
     return NULL;
 }
 
-int run_stress_test(const char *host, int port, int num_threads, int duration_sec, int unthrottled) {
+int run_stress_test(const char *host, int port, int num_threads, int duration_sec, int delay_ms) {
     if (num_threads < 1) num_threads = 100;
     if (duration_sec < 1) duration_sec = 15;
+    if (delay_ms < 0) delay_ms = 0;
 
     printf("======================================================================\n");
     printf("  TurfGrid High-Concurrency Multi-Threaded Stress Test Engine\n");
     printf("======================================================================\n");
     printf("  Target Server : %s:%d\n", host, port);
     printf("  Concurrency   : %d AI Threads (Independent Weighted Local-Radar AI)\n", num_threads);
-    printf("  Duration      : %d seconds (%s)\n", duration_sec,
-           unthrottled ? "Unthrottled Max-Load" : "2ms Paced Swarm");
+    if (delay_ms > 0) {
+        printf("  Duration      : %d seconds (Move Delay: %d ms/step)\n", duration_sec, delay_ms);
+    } else {
+        printf("  Duration      : %d seconds (Move Delay: 0 ms — Unthrottled Max-Load)\n", duration_sec);
+    }
     printf("----------------------------------------------------------------------\n");
 
     pthread_t    *tids    = calloc((size_t)num_threads, sizeof(pthread_t));
@@ -305,7 +319,7 @@ int run_stress_test(const char *host, int port, int num_threads, int duration_se
         args[i].host          = host;
         args[i].port          = port;
         args[i].duration_sec  = duration_sec;
-        args[i].unthrottled   = unthrottled;
+        args[i].delay_ms      = delay_ms;
         args[i].gate          = &gate;
         args[i].samples_ms    = malloc(sizeof(double) * MAX_SAMPLES_PER_THREAD);
 
