@@ -129,14 +129,14 @@ int ipc_register_player(TurfSharedState *shm, const char *name,
             team = (uint8_t)((slot % 4) + 1);
         }
 
-        /* Four-corner faction spawn bases with small jitter (0..9) */
-        int jitter_x = slot % 10;
-        int jitter_y = (slot / 4) % 10;
+        /* Four-corner faction spawn bases with dispersed 60x60 home zone */
+        int jitter_x = (slot * 17) % 60;
+        int jitter_y = (slot * 31) % 60;
         switch (team) {
-            case TEAM_RED:    sx = 10 + jitter_x;            sy = 10 + jitter_y;            break;
-            case TEAM_BLUE:   sx = (MAP_W - 11) - jitter_x;  sy = 10 + jitter_y;            break;
-            case TEAM_YELLOW: sx = 10 + jitter_x;            sy = (MAP_H - 11) - jitter_y;  break;
-            case TEAM_GREEN:  sx = (MAP_W - 11) - jitter_x;  sy = (MAP_H - 11) - jitter_y;  break;
+            case TEAM_RED:    sx = 15 + jitter_x;            sy = 15 + jitter_y;            break;
+            case TEAM_BLUE:   sx = (MAP_W - 16) - jitter_x;  sy = 15 + jitter_y;            break;
+            case TEAM_YELLOW: sx = 15 + jitter_x;            sy = (MAP_H - 16) - jitter_y;  break;
+            case TEAM_GREEN:  sx = (MAP_W - 16) - jitter_x;  sy = (MAP_H - 16) - jitter_y;  break;
         }
 
         PlayerSlot *p = &shm->players[slot];
@@ -199,9 +199,59 @@ int ipc_cleanup_stale_players(TurfSharedState *shm, int timeout_sec) {
     return cleaned;
 }
 
+/* Sample 8 compass directions around (cx, cy) while holding map_lock.
+ * Probes near (dist=6) and mid-range (dist=14) 3x3 windows (max 18 tiles/dir)
+ * so each AI bot can independently evaluate blank vs. enemy territory weights.
+ */
+static void sample_local_radar_locked(const TurfSharedState *shm, int cx, int cy,
+                                      uint8_t team,
+                                      uint8_t out_empty[RADAR_DIRS],
+                                      uint8_t out_enemy[RADAR_DIRS]) {
+    static const int R_DX[RADAR_DIRS] = { 0,  1,  1,  1,  0, -1, -1, -1 };
+    static const int R_DY[RADAR_DIRS] = {-1, -1,  0,  1,  1,  1,  0, -1 };
+    static const int PROBE_DIST[2]    = { 6, 14 };
+
+    for (int d = 0; d < RADAR_DIRS; d++) {
+        int near_x = cx + R_DX[d] * PROBE_DIST[0];
+        int near_y = cy + R_DY[d] * PROBE_DIST[0];
+
+        if (near_x < 2 || near_x >= MAP_W - 2 || near_y < 2 || near_y >= MAP_H - 2) {
+            out_empty[d] = (uint8_t)RADAR_WALL;
+            out_enemy[d] = 0;
+            continue;
+        }
+
+        uint8_t empty_cnt = 0;
+        uint8_t enemy_cnt = 0;
+        for (int p = 0; p < 2; p++) {
+            int px_c = cx + R_DX[d] * PROBE_DIST[p];
+            int py_c = cy + R_DY[d] * PROBE_DIST[p];
+            for (int oy = -1; oy <= 1; oy++) {
+                int py = py_c + oy;
+                if (py < 0 || py >= MAP_H) continue;
+                const uint8_t *row = shm->grid[py];
+                for (int ox = -1; ox <= 1; ox++) {
+                    int px = px_c + ox;
+                    if (px < 0 || px >= MAP_W) continue;
+                    uint8_t t = row[px];
+                    if (t == TEAM_NONE) {
+                        empty_cnt++;
+                    } else if (t != team) {
+                        enemy_cnt++;
+                    }
+                }
+            }
+        }
+        out_empty[d] = empty_cnt;
+        out_enemy[d] = enemy_cnt;
+    }
+}
+
 void ipc_move_and_paint(TurfSharedState *shm, int slot,
                         int8_t dx, int8_t dy, uint8_t radius,
-                        uint16_t *out_x, uint16_t *out_y, uint16_t *out_painted) {
+                        uint16_t *out_x, uint16_t *out_y, uint16_t *out_painted,
+                        uint8_t out_dir_empty[RADAR_DIRS],
+                        uint8_t out_dir_enemy[RADAR_DIRS]) {
     uint8_t team = TEAM_NONE;
     int nx = 0, ny = 0;
 
@@ -224,13 +274,16 @@ void ipc_move_and_paint(TurfSharedState *shm, int slot,
 
     if (team == TEAM_NONE) {
         *out_x = 0; *out_y = 0; *out_painted = 0;
+        memset(out_dir_empty, 0, RADAR_DIRS);
+        memset(out_dir_enemy, 0, RADAR_DIRS);
         return;
     }
 
-    /* Step 2: Paint brush on 500x500 grid (map_lock only -> zero deadlock risk) */
+    /* Step 2: Paint brush & sample 8-way radar on 500x500 grid (map_lock only -> zero deadlock risk) */
     if (radius > MAX_BRUSH_RADIUS) radius = MAX_BRUSH_RADIUS;
     pthread_rwlock_wrlock(&shm->map_lock);
     uint16_t painted = paint_area_locked(shm, nx, ny, (int)radius, team);
+    sample_local_radar_locked(shm, nx, ny, team, out_dir_empty, out_dir_enemy);
     pthread_rwlock_unlock(&shm->map_lock);
 
     *out_x       = (uint16_t)nx;

@@ -19,7 +19,9 @@ int  ipc_cleanup_stale_players(TurfSharedState *shm, int timeout_sec);
 /* Game operations (Protected by process-shared rwlock, ACID guaranteed) */
 void ipc_move_and_paint(TurfSharedState *shm, int slot,
                         int8_t dx, int8_t dy, uint8_t radius,
-                        uint16_t *out_x, uint16_t *out_y, uint16_t *out_painted);
+                        uint16_t *out_x, uint16_t *out_y, uint16_t *out_painted,
+                        uint8_t out_dir_empty[RADAR_DIRS],
+                        uint8_t out_dir_enemy[RADAR_DIRS]);
 
 void ipc_build_map_sync(TurfSharedState *shm, uint8_t mode,
                         uint16_t view_x, uint16_t view_y,

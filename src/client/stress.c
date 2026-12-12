@@ -5,6 +5,7 @@
 #include "proto.h"
 
 #include <arpa/inet.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,24 +13,41 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_SAMPLES_PER_THREAD 20000
+#define MAX_SAMPLES_PER_THREAD 4096
+#define BOT_STACK_BYTES        (256 * 1024)
+
+/* 8 compass unit vectors: N, NE, E, SE, S, SW, W, NW */
+static const int AI_DX[RADAR_DIRS] = { 0,  1,  1,  1,  0, -1, -1, -1 };
+static const int AI_DY[RADAR_DIRS] = {-1, -1,  0,  1,  1,  1,  0, -1 };
+
+/* Deadlock-free start gate synchronizing up to 2000+ concurrent bot threads */
+typedef struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t  ready_cv;
+    pthread_cond_t  go_cv;
+    int             target_count;
+    int             ready_count;
+    int             go;
+} StartGate;
 
 typedef struct {
-    int                thread_id;
-    const char        *host;
-    int                port;
-    int                duration_sec;
-    int                unthrottled;
-    pthread_barrier_t *barrier;
+    int        thread_id;
+    int        total_threads;
+    const char *host;
+    int        port;
+    int        duration_sec;
+    int        unthrottled;
+    StartGate  *gate;
 
-    /* Per-thread metrics (Lock-free during execution!) */
-    uint64_t           req_sent;
-    uint64_t           req_ok;
-    uint64_t           req_fail;
-    uint64_t           tiles_painted;
-    double             latency_sum_ms;
-    double            *samples_ms;
-    size_t             sample_count;
+    /* Per-thread metrics (Lock-free during execution) */
+    int        conn_ok;
+    uint64_t   req_sent;
+    uint64_t   req_ok;
+    uint64_t   req_fail;
+    uint64_t   tiles_painted;
+    double     latency_sum_ms;
+    double    *samples_ms;
+    size_t     sample_count;
 } BotThreadArg;
 
 static double now_precise_ms(void) {
@@ -44,24 +62,120 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-/* Individual AI Bot Thread: Connects, waits at barrier, then swarms center */
+static void gate_arrive_and_wait(StartGate *gate) {
+    pthread_mutex_lock(&gate->mtx);
+    gate->ready_count++;
+    if (gate->ready_count >= gate->target_count) {
+        pthread_cond_signal(&gate->ready_cv);
+    }
+    while (!gate->go) {
+        pthread_cond_wait(&gate->go_cv, &gate->mtx);
+    }
+    pthread_mutex_unlock(&gate->mtx);
+}
+
+/* Independent Per-Bot Movement Decision Algorithm:
+ * - Phase 1 (Opening Scatter): Random walk dispersion with boundary reflection.
+ * - Phase 2 (Weighted Local Utility): Evaluates 8 compass probes independently
+ *   comparing blank tile expansion (w_empty) vs. enemy territory capture (w_enemy)
+ *   vs. redundant friendly overlap (-w_own), combined with momentum and position.
+ */
+static void choose_ai_move(int thread_id, int cur_x, int cur_y,
+                           int *cur_dir, int step_idx, int scatter_steps,
+                           int has_radar,
+                           const uint8_t dir_empty[RADAR_DIRS],
+                           const uint8_t dir_enemy[RADAR_DIRS],
+                           unsigned int *rng,
+                           int *out_dx, int *out_dy) {
+    /* Role specialization per bot: Explorer / Raider / Balanced */
+    int role    = thread_id % 3;
+    int w_empty = (role == 0) ? 20 : ((role == 1) ? 14 : 17);
+    int w_enemy = (role == 0) ? 14 : ((role == 1) ? 22 : 18);
+    int w_own   = 6;
+
+    int chosen_dir = *cur_dir;
+
+    if (step_idx < scatter_steps || !has_radar) {
+        /* Phase 1: Pure decentralized random walk from spawn */
+        if ((rand_r(rng) % 100) < 30) {
+            int turn = (int)(rand_r(rng) % 5) - 2; /* -2..+2 octants */
+            if (turn == 0) turn = 1;
+            chosen_dir = (chosen_dir + turn + RADAR_DIRS) % RADAR_DIRS;
+        }
+        int test_x = cur_x + AI_DX[chosen_dir] * 8;
+        int test_y = cur_y + AI_DY[chosen_dir] * 8;
+        if (test_x < 10 || test_x >= MAP_W - 10 || test_y < 10 || test_y >= MAP_H - 10) {
+            chosen_dir = (chosen_dir + 3 + (int)(rand_r(rng) % 3)) % RADAR_DIRS;
+        }
+    } else {
+        /* Phase 2: 8-Direction Weighted Utility Scoring */
+        int best_score = -100000;
+        int best_dir   = chosen_dir;
+
+        for (int d = 0; d < RADAR_DIRS; d++) {
+            if (dir_empty[d] == RADAR_WALL) continue;
+
+            int empty_c = (int)dir_empty[d];
+            int enemy_c = (int)dir_enemy[d];
+            int own_c   = 18 - empty_c - enemy_c;
+            if (own_c < 0) own_c = 0;
+
+            /* Core weighted payoff: Blank expansion vs. Enemy takeover vs. Friendly waste */
+            int score = (w_empty * empty_c) + (w_enemy * enemy_c) - (w_own * own_c);
+
+            /* Heading momentum & anti-oscillation */
+            int diff = abs(d - *cur_dir);
+            if (diff > 4) diff = 8 - diff;
+            if (diff == 0)      score += 24;
+            else if (diff == 1) score += 10;
+            else if (diff == 4) score -= 35;
+
+            /* Self-position boundary awareness */
+            if (cur_x < 30 && AI_DX[d] < 0)          score -= 45;
+            if (cur_x > MAP_W - 31 && AI_DX[d] > 0)  score -= 45;
+            if (cur_y < 30 && AI_DY[d] < 0)          score -= 45;
+            if (cur_y > MAP_H - 31 && AI_DY[d] > 0)  score -= 45;
+
+            /* Independent stochastic tie-breaker */
+            score += (int)(rand_r(rng) % 28);
+
+            if (score > best_score) {
+                best_score = score;
+                best_dir   = d;
+            }
+        }
+        chosen_dir = best_dir;
+    }
+
+    *cur_dir = chosen_dir;
+    int step = 2 + (int)(rand_r(rng) % 2); /* 2..3 tiles (within MAX_STEP_DELTA) */
+    *out_dx  = AI_DX[chosen_dir] * step;
+    *out_dy  = AI_DY[chosen_dir] * step;
+}
+
 static void *bot_worker_thread(void *arg) {
     BotThreadArg *bot = (BotThreadArg *)arg;
-    unsigned int rng = (unsigned int)(time(NULL) ^ (bot->thread_id * 2654435761U));
+    unsigned int rng = (unsigned int)(time(NULL) ^ ((unsigned int)bot->thread_id * 2654435761U));
+
+    /* Micro-stagger TCP SYN burst when launching 500..2000+ threads */
+    if (bot->total_threads >= 500) {
+        usleep((useconds_t)((bot->thread_id % 50) * 1000));
+    }
 
     int fd = connect_to_server(bot->host, bot->port);
     if (fd < 0) {
+        bot->req_sent++;
         bot->req_fail++;
-        pthread_barrier_wait(bot->barrier);
+        gate_arrive_and_wait(bot->gate);
         return NULL;
     }
-    set_socket_timeout(fd, 5);
+    set_socket_timeout(fd, 8);
 
-    /* 1. Assign bot evenly to RED, BLUE, YELLOW, GREEN */
+    /* 1. Login Handshake: assign bot evenly across RED, BLUE, YELLOW, GREEN */
     uint8_t team = (uint8_t)((bot->thread_id % 4) + 1);
     PayloadLoginReq lreq;
     memset(&lreq, 0, sizeof(lreq));
-    snprintf(lreq.name, sizeof(lreq.name), "AI_%03d", bot->thread_id);
+    snprintf(lreq.name, sizeof(lreq.name), "AI_%04d", bot->thread_id);
     lreq.pref_team = team;
     lreq.is_bot    = 1;
 
@@ -73,45 +187,37 @@ static void *bot_worker_thread(void *arg) {
     if (send_packet(fd, OP_LOGIN_REQ, seq++, &lreq, sizeof(lreq)) != PROTO_OK ||
         recv_packet(fd, &hdr, &lresp, sizeof(lresp), &blen) != PROTO_OK ||
         hdr.opcode != OP_LOGIN_RESP) {
+        bot->req_sent++;
         bot->req_fail++;
         close(fd);
-        pthread_barrier_wait(bot->barrier);
+        gate_arrive_and_wait(bot->gate);
         return NULL;
     }
 
-    int cur_x = ntohs(lresp.spawn_x);
-    int cur_y = ntohs(lresp.spawn_y);
+    bot->conn_ok = 1;
+    int cur_x         = ntohs(lresp.spawn_x);
+    int cur_y         = ntohs(lresp.spawn_y);
+    int cur_dir       = (int)(rand_r(&rng) % RADAR_DIRS);
+    int scatter_steps = 12 + (int)(rand_r(&rng) % 14);
+    int step_idx      = 0;
+    int has_radar     = 0;
+    uint8_t dir_empty[RADAR_DIRS] = {0};
+    uint8_t dir_enemy[RADAR_DIRS] = {0};
 
-    /* 2. Synchronize all 100+ threads to fire simultaneously */
-    pthread_barrier_wait(bot->barrier);
+    /* 2. Wait at synchronized start gate until all bots are ready */
+    gate_arrive_and_wait(bot->gate);
 
     double start_ms = now_precise_ms();
     double end_ms   = start_ms + (double)bot->duration_sec * 1000.0;
-    double half_ms  = start_ms + (double)bot->duration_sec * 500.0;
 
     while (1) {
         double t0 = now_precise_ms();
         if (t0 >= end_ms) break;
 
-        /* AI Swarm Strategy:
-         * First 50% duration (outside center): 70% march toward (250, 250), 30% flank.
-         * Second 50% or inside center battleground: aggressive 360-degree turf battle.
-         */
         int dx = 0, dy = 0;
-        int dist_cx = (MAP_W / 2) - cur_x;
-        int dist_cy = (MAP_H / 2) - cur_y;
-        int in_center = (abs(dist_cx) < 70 && abs(dist_cy) < 70);
-
-        if (!in_center && t0 < half_ms && (rand_r(&rng) % 100) < 70) {
-            int step_x = (rand_r(&rng) % 2) + 2; /* 2..3 */
-            int step_y = (rand_r(&rng) % 2) + 2;
-            dx = (dist_cx > 0) ? step_x : (dist_cx < 0 ? -step_x : 0);
-            dy = (dist_cy > 0) ? step_y : (dist_cy < 0 ? -step_y : 0);
-        } else {
-            dx = (int)(rand_r(&rng) % 7) - 3;    /* -3..+3 */
-            dy = (int)(rand_r(&rng) % 7) - 3;
-            if (dx == 0 && dy == 0) dx = 2;
-        }
+        choose_ai_move(bot->thread_id, cur_x, cur_y, &cur_dir,
+                       step_idx++, scatter_steps, has_radar,
+                       dir_empty, dir_enemy, &rng, &dx, &dy);
 
         PayloadMovePaint mreq;
         mreq.dx           = (int8_t)dx;
@@ -131,9 +237,13 @@ static void *bot_worker_thread(void *arg) {
             bot->req_ok++;
             cur_x = ntohs(mack.new_x);
             cur_y = ntohs(mack.new_y);
-            bot->tiles_painted += ntohs(mack.painted_count);
+            memcpy(dir_empty, mack.dir_empty, RADAR_DIRS);
+            memcpy(dir_enemy, mack.dir_enemy, RADAR_DIRS);
+            has_radar = 1;
+
+            bot->tiles_painted  += ntohs(mack.painted_count);
             bot->latency_sum_ms += rtt_ms;
-            if (bot->sample_count < MAX_SAMPLES_PER_THREAD) {
+            if (bot->samples_ms && bot->sample_count < MAX_SAMPLES_PER_THREAD) {
                 bot->samples_ms[bot->sample_count++] = rtt_ms;
             }
         } else {
@@ -142,7 +252,7 @@ static void *bot_worker_thread(void *arg) {
         }
 
         if (!bot->unthrottled) {
-            usleep(2000); /* 2ms pacing -> ~30,000+ TPS across 100 bots while keeping UI smooth */
+            usleep(2000); /* 2ms pacing keeps CPU/UI responsive across 20..2000 threads */
         }
     }
 
@@ -159,36 +269,84 @@ int run_stress_test(const char *host, int port, int num_threads, int duration_se
     printf("  TurfGrid High-Concurrency Multi-Threaded Stress Test Engine\n");
     printf("======================================================================\n");
     printf("  Target Server : %s:%d\n", host, port);
-    printf("  Concurrency   : %d Threads (4 Factions: RED / BLUE / YELLOW / GREEN)\n", num_threads);
+    printf("  Concurrency   : %d AI Threads (Independent Weighted Local-Radar AI)\n", num_threads);
     printf("  Duration      : %d seconds (%s)\n", duration_sec,
            unthrottled ? "Unthrottled Max-Load" : "2ms Paced Swarm");
     printf("----------------------------------------------------------------------\n");
 
-    pthread_t    *tids = calloc((size_t)num_threads, sizeof(pthread_t));
-    BotThreadArg *args = calloc((size_t)num_threads, sizeof(BotThreadArg));
-    pthread_barrier_t barrier;
-    pthread_barrier_init(&barrier, NULL, (unsigned int)num_threads);
-
-    for (int i = 0; i < num_threads; i++) {
-        args[i].thread_id    = i;
-        args[i].host         = host;
-        args[i].port         = port;
-        args[i].duration_sec = duration_sec;
-        args[i].unthrottled  = unthrottled;
-        args[i].barrier      = &barrier;
-        args[i].samples_ms   = malloc(sizeof(double) * MAX_SAMPLES_PER_THREAD);
-        pthread_create(&tids[i], NULL, bot_worker_thread, &args[i]);
+    pthread_t    *tids    = calloc((size_t)num_threads, sizeof(pthread_t));
+    uint8_t      *spawned = calloc((size_t)num_threads, sizeof(uint8_t));
+    BotThreadArg *args    = calloc((size_t)num_threads, sizeof(BotThreadArg));
+    if (!tids || !spawned || !args) {
+        fprintf(stderr, "[ERROR] Out of memory allocating %d bot descriptors\n", num_threads);
+        free(tids); free(spawned); free(args);
+        return 1;
     }
 
-    printf("[*] Spawned %d concurrent AI threads... Battle in progress!\n", num_threads);
-    double wall_start = now_precise_ms();
+    StartGate gate;
+    pthread_mutex_init(&gate.mtx, NULL);
+    pthread_cond_init(&gate.ready_cv, NULL);
+    pthread_cond_init(&gate.go_cv, NULL);
+    gate.target_count = num_threads;
+    gate.ready_count  = 0;
+    gate.go           = 0;
 
-    uint64_t total_sent = 0, total_ok = 0, total_fail = 0, total_painted = 0;
-    double   total_lat_ms = 0.0;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    size_t stack_sz = BOT_STACK_BYTES;
+#ifdef PTHREAD_STACK_MIN
+    if (stack_sz < (size_t)PTHREAD_STACK_MIN) stack_sz = (size_t)PTHREAD_STACK_MIN;
+#endif
+    pthread_attr_setstacksize(&attr, stack_sz);
+
+    for (int i = 0; i < num_threads; i++) {
+        args[i].thread_id     = i;
+        args[i].total_threads = num_threads;
+        args[i].host          = host;
+        args[i].port          = port;
+        args[i].duration_sec  = duration_sec;
+        args[i].unthrottled   = unthrottled;
+        args[i].gate          = &gate;
+        args[i].samples_ms    = malloc(sizeof(double) * MAX_SAMPLES_PER_THREAD);
+
+        if (pthread_create(&tids[i], &attr, bot_worker_thread, &args[i]) == 0) {
+            spawned[i] = 1;
+        } else {
+            args[i].req_sent = 1;
+            args[i].req_fail = 1;
+            pthread_mutex_lock(&gate.mtx);
+            gate.target_count--;
+            if (gate.ready_count >= gate.target_count) {
+                pthread_cond_signal(&gate.ready_cv);
+            }
+            pthread_mutex_unlock(&gate.mtx);
+        }
+    }
+    pthread_attr_destroy(&attr);
+
+    /* Wait until all spawned threads complete Login Handshake, then fire simultaneously */
+    pthread_mutex_lock(&gate.mtx);
+    while (gate.ready_count < gate.target_count) {
+        pthread_cond_wait(&gate.ready_cv, &gate.mtx);
+    }
+    double wall_start = now_precise_ms();
+    gate.go = 1;
+    pthread_cond_broadcast(&gate.go_cv);
+    pthread_mutex_unlock(&gate.mtx);
+
+    printf("[*] %d AI bots synchronized! Decentralized weighted territory war in progress...\n",
+           gate.target_count);
+
+    int      conn_ok_cnt   = 0;
+    uint64_t total_sent    = 0, total_ok = 0, total_fail = 0, total_painted = 0;
+    double   total_lat_ms  = 0.0;
     size_t   total_samples = 0;
 
     for (int i = 0; i < num_threads; i++) {
-        pthread_join(tids[i], NULL);
+        if (spawned[i]) {
+            pthread_join(tids[i], NULL);
+        }
+        conn_ok_cnt   += args[i].conn_ok;
         total_sent    += args[i].req_sent;
         total_ok      += args[i].req_ok;
         total_fail    += args[i].req_fail;
@@ -199,7 +357,10 @@ int run_stress_test(const char *host, int port, int num_threads, int duration_se
 
     double elapsed_sec = (now_precise_ms() - wall_start) / 1000.0;
     if (elapsed_sec <= 0.0) elapsed_sec = 0.001;
-    pthread_barrier_destroy(&barrier);
+
+    pthread_mutex_destroy(&gate.mtx);
+    pthread_cond_destroy(&gate.ready_cv);
+    pthread_cond_destroy(&gate.go_cv);
 
     /* Aggregate latency distribution (Min / Avg / P50 / P95 / P99 / Max) */
     double min_ms = 0, p50_ms = 0, p95_ms = 0, p99_ms = 0, max_ms = 0;
@@ -207,33 +368,42 @@ int run_stress_test(const char *host, int port, int num_threads, int duration_se
 
     if (total_samples > 0) {
         double *all = malloc(sizeof(double) * total_samples);
-        size_t pos = 0;
-        for (int i = 0; i < num_threads; i++) {
-            memcpy(all + pos, args[i].samples_ms, sizeof(double) * args[i].sample_count);
-            pos += args[i].sample_count;
+        if (all) {
+            size_t pos = 0;
+            for (int i = 0; i < num_threads; i++) {
+                if (args[i].samples_ms && args[i].sample_count > 0) {
+                    memcpy(all + pos, args[i].samples_ms, sizeof(double) * args[i].sample_count);
+                    pos += args[i].sample_count;
+                }
+            }
+            qsort(all, total_samples, sizeof(double), cmp_double);
+            min_ms = all[0];
+            p50_ms = all[(size_t)(total_samples * 0.50)];
+            p95_ms = all[(size_t)(total_samples * 0.95)];
+            p99_ms = all[(size_t)(total_samples * 0.99)];
+            max_ms = all[total_samples - 1];
+            free(all);
         }
-        qsort(all, total_samples, sizeof(double), cmp_double);
-        min_ms = all[0];
-        p50_ms = all[(size_t)(total_samples * 0.50)];
-        p95_ms = all[(size_t)(total_samples * 0.95)];
-        p99_ms = all[(size_t)(total_samples * 0.99)];
-        max_ms = all[total_samples - 1];
-        free(all);
     }
 
     for (int i = 0; i < num_threads; i++) free(args[i].samples_ms);
     free(args);
+    free(spawned);
     free(tids);
 
-    double success_rate = (total_sent > 0) ? ((double)total_ok * 100.0 / (double)total_sent) : 0.0;
+    double success_rate = (total_sent > 0) ? ((double)total_ok   * 100.0 / (double)total_sent) : 0.0;
+    double failure_rate = (total_sent > 0) ? ((double)total_fail * 100.0 / (double)total_sent) : 0.0;
     double throughput   = (double)total_ok / elapsed_sec;
 
     printf("\n==================== STRESS TEST REPORT ====================\n");
     printf("  Elapsed Time      : %.2f sec\n", elapsed_sec);
-    printf("  Concurrent Bots   : %d threads\n", num_threads);
+    printf("  Concurrent Bots   : %d threads (Connected: %d / %d)\n",
+           num_threads, conn_ok_cnt, num_threads);
     printf("  Total Requests    : %llu\n", (unsigned long long)total_sent);
-    printf("  Successful        : %llu (%.2f%%)\n", (unsigned long long)total_ok, success_rate);
-    printf("  Failed / Timeout  : %llu\n", (unsigned long long)total_fail);
+    printf("  Successful        : %llu (Success Rate: %.2f%%)\n",
+           (unsigned long long)total_ok, success_rate);
+    printf("  Failed / Timeout  : %llu (Failure Rate: %.2f%%)\n",
+           (unsigned long long)total_fail, failure_rate);
     printf("  Tiles Captured    : %llu tile updates\n", (unsigned long long)total_painted);
     printf("  Throughput (TPS)  : %.2f req/sec\n", throughput);
     printf("------------------ Latency Statistics (ms) -----------------\n");

@@ -7,10 +7,26 @@
 #include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+int raise_fd_limit(int target_fds) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return -1;
+    if (rl.rlim_cur < (rlim_t)target_fds) {
+        rlim_t desired = (rlim_t)target_fds;
+        if (rl.rlim_max != RLIM_INFINITY && desired > rl.rlim_max) {
+            desired = rl.rlim_max;
+        }
+        rl.rlim_cur = desired;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return -1;
+    return (int)rl.rlim_cur;
+}
 
 /* Read exact 'count' bytes from TCP stream; handles partial reads & EINTR */
 ssize_t read_n(int fd, void *buf, size_t count) {
@@ -86,7 +102,7 @@ int create_listen_socket(int port, int nonblocking) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 256) < 0) {
+    if (listen(fd, 4096) < 0) {
         close(fd);
         return -1;
     }
@@ -106,11 +122,20 @@ int connect_to_server(const char *host, int port) {
 
     int fd = -1;
     for (rp = res; rp != NULL; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0) continue;
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) break;
+            if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+            int err = errno;
+            close(fd);
+            fd = -1;
+            if (err == EAGAIN || err == EINTR || err == EADDRNOTAVAIL) {
+                usleep(5000);
+                continue;
+            }
+            break;
+        }
+        if (fd >= 0) break;
     }
     freeaddrinfo(res);
 

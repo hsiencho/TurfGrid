@@ -15,7 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define MAX_WORKER_CLIENTS 64
+#define MAX_WORKER_CLIENTS 640
 
 typedef struct {
     int      fd;
@@ -118,10 +118,12 @@ static int handle_client_packet(TurfSharedState *shm, ClientConn *c,
             }
 
             uint16_t nx = 0, ny = 0, painted = 0;
-            ipc_move_and_paint(shm, c->player_slot, req->dx, req->dy,
-                               req->brush_radius, &nx, &ny, &painted);
-
             PayloadMoveAck ack;
+            memset(&ack, 0, sizeof(ack));
+            ipc_move_and_paint(shm, c->player_slot, req->dx, req->dy,
+                               req->brush_radius, &nx, &ny, &painted,
+                               ack.dir_empty, ack.dir_enemy);
+
             ack.status        = 0;
             ack.new_x         = htons(nx);
             ack.new_y         = htons(ny);
@@ -158,7 +160,7 @@ static int handle_client_packet(TurfSharedState *shm, ClientConn *c,
     }
 }
 
-/* Preforked Worker Process Loop: multiplexes listen_fd + up to 64 clients via poll() */
+/* Preforked Worker Process Loop: multiplexes listen_fd + up to 640 clients via poll() */
 static void worker_loop(int worker_idx, int listen_fd, TurfSharedState *shm) {
     ClientConn clients[MAX_WORKER_CLIENTS];
     struct pollfd pfds[MAX_WORKER_CLIENTS + 1];
@@ -169,16 +171,13 @@ static void worker_loop(int worker_idx, int listen_fd, TurfSharedState *shm) {
         clients[i].player_slot = -1;
     }
 
-    LOGI("WORKER", "Worker #%d started and ready for connections", worker_idx);
+    LOGI("WORKER", "Worker #%d started (capacity=%d sockets)", worker_idx, MAX_WORKER_CLIENTS);
     uint8_t body_buf[MAX_PACKET_SIZE];
 
     while (shm->running) {
-        pfds[0].fd      = listen_fd;
-        pfds[0].events  = POLLIN;
-        pfds[0].revents = 0;
-
         int map_idx[MAX_WORKER_CLIENTS + 1];
         int nfds = 1;
+        int active_clients = 0;
 
         for (int i = 0; i < MAX_WORKER_CLIENTS; i++) {
             if (clients[i].fd >= 0) {
@@ -187,8 +186,14 @@ static void worker_loop(int worker_idx, int listen_fd, TurfSharedState *shm) {
                 pfds[nfds].revents = 0;
                 map_idx[nfds]      = i;
                 nfds++;
+                active_clients++;
             }
         }
+
+        /* Only poll listen_fd when this worker has free client slots */
+        pfds[0].fd      = (active_clients < MAX_WORKER_CLIENTS) ? listen_fd : -1;
+        pfds[0].events  = POLLIN;
+        pfds[0].revents = 0;
 
         int ready = poll(pfds, (nfds_t)nfds, 1000);
         if (ready < 0) {
@@ -196,15 +201,14 @@ static void worker_loop(int worker_idx, int listen_fd, TurfSharedState *shm) {
             break;
         }
 
-        /* 1. Accept incoming connections if this worker has free slots */
+        /* 1. Accept incoming connections while this worker still has free slots */
         if (pfds[0].revents & POLLIN) {
-            while (shm->running) {
+            while (shm->running && active_clients < MAX_WORKER_CLIENTS) {
                 struct sockaddr_in caddr;
                 socklen_t clen = sizeof(caddr);
                 int cfd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
                 if (cfd < 0) break; /* EAGAIN: another preforked worker grabbed it */
 
-                int placed = 0;
                 for (int i = 0; i < MAX_WORKER_CLIENTS; i++) {
                     if (clients[i].fd < 0) {
                         set_tcp_nodelay(cfd);
@@ -213,11 +217,10 @@ static void worker_loop(int worker_idx, int listen_fd, TurfSharedState *shm) {
                         clients[i].logged_in   = 0;
                         clients[i].player_slot = -1;
                         clients[i].last_active = time(NULL);
-                        placed = 1;
+                        active_clients++;
                         break;
                     }
                 }
-                if (!placed) close(cfd);
             }
         }
 
@@ -295,6 +298,10 @@ int main(int argc, char *argv[]) {
     int port = (argc >= 2) ? atoi(argv[1]) : DEFAULT_PORT;
 
     signal(SIGPIPE, SIG_IGN);
+    int fd_lim = raise_fd_limit(8192);
+    if (fd_lim > 0) {
+        LOGI("MASTER", "File descriptor soft limit set to %d", fd_lim);
+    }
 
     /* 1. Initialize POSIX Shared Memory & Process-Shared Locks */
     g_shm = ipc_create_and_init();

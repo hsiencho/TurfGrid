@@ -91,12 +91,13 @@ int run_security_test(const char *host, int port) {
 static void print_usage(const char *prog) {
     printf("Usage:\n");
     printf("  Interactive TUI : %s <host> <port> [--name NAME] [--team red|blue|yellow|green]\n", prog);
-    printf("  100-Bot Stress  : %s <host> <port> --stress <threads> [--duration <sec>] [--fast]\n", prog);
+    printf("  AI Stress Test  : %s <host> <port> --stress <20|100|1000|2000> [--duration <sec>] [--fast]\n", prog);
     printf("  Security Proof  : %s <host> <port> --test-security\n", prog);
 }
 
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
+    raise_fd_limit(8192);
 
     const char *host = "127.0.0.1";
     int         port = DEFAULT_PORT;

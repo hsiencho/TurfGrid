@@ -16,9 +16,11 @@
 #define ZOOM_H              30                /* 1:1 local zoom height */
 #define MAP_PACKED_BYTES    5000              /* 100 * 100 / 2 (4-bit per cell) */
 
-#define MAX_PLAYERS         256
+#define MAX_PLAYERS         4096
 #define MAX_STEP_DELTA      3                 /* Anti-cheat: max dx/dy per move */
 #define MAX_BRUSH_RADIUS    2                 /* 5x5 brush (radius = 2) */
+#define RADAR_DIRS          8                 /* 8-way local sensor (N,NE,E,SE,S,SW,W,NW) */
+#define RADAR_WALL          0xFFU             /* Marks out-of-bounds radar probe */
 
 /* === Server & IPC Constants === */
 #define DEFAULT_PORT        8888
@@ -60,7 +62,7 @@ typedef struct {
     char     name[16];
 } PlayerSlot;
 
-/* === POSIX Shared Memory Structure (~260 KB) ===
+/* === POSIX Shared Memory Structure (~410 KB) ===
  * Synchronized across Master, Worker Pool, and Monitor processes via
  * PTHREAD_PROCESS_SHARED locks to guarantee ACID data consistency.
  */

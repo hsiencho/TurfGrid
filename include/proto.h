@@ -64,12 +64,14 @@ typedef struct __attribute__((packed)) {
     uint8_t brush_radius; /* 0 .. 2 (2 = 5x5 area) */
 } PayloadMovePaint;
 
-/* 0x0004: Server -> Client Lightweight Move Ack */
+/* 0x0004: Server -> Client Lightweight Move Ack + 8-Way Local Radar */
 typedef struct __attribute__((packed)) {
-    uint8_t  status;        /* 0 = OK, >0 = rejected */
+    uint8_t  status;          /* 0 = OK, >0 = rejected */
     uint16_t new_x;
     uint16_t new_y;
-    uint16_t painted_count; /* Number of newly captured tiles */
+    uint16_t painted_count;   /* Number of newly captured tiles */
+    uint8_t  dir_empty[8];    /* Unclaimed tile count (0..18) per compass dir, or 0xFF if wall */
+    uint8_t  dir_enemy[8];    /* Enemy-occupied tile count (0..18) per compass dir */
 } PayloadMoveAck;
 
 /* 0x0005: Client -> Server Map Sync Request */

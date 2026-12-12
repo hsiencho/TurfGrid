@@ -50,7 +50,7 @@ $(BUILD_DIR)/srv_%.o: src/server/%.c | $(BUILD_DIR)
 server: $(SRV_OBJS) $(LIB_TURF)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-# 3. Multi-Threaded Client (Ncurses TUI + 100-Thread Stress Engine)
+# 3. Multi-Threaded Client (Ncurses TUI + 20..2000 Thread AI Stress Engine)
 $(BUILD_DIR)/cli_%.o: src/client/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(NCURSES_CFLAGS) -c $< -o $@
 

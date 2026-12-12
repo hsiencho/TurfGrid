@@ -9,7 +9,8 @@
 ssize_t read_n(int fd, void *buf, size_t count);
 ssize_t write_n(int fd, const void *buf, size_t count);
 
-/* Socket helpers */
+/* Socket & OS resource helpers */
+int raise_fd_limit(int target_fds);
 int create_listen_socket(int port, int nonblocking);
 int connect_to_server(const char *host, int port);
 int set_socket_timeout(int fd, int timeout_sec);
