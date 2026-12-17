@@ -266,12 +266,12 @@ static void render_frame(ClientUIContext *ctx) {
     if (view_h > max_box_h) view_h = max_box_h;
 
     if (mode == 0) {
-        /* Lock 1:1 visual square aspect ratio (terminal char height ~= 2 * width) */
-        if (view_w > view_h * 2) {
-            view_w = view_h * 2;
+        /* Lock 1:1 visual square for Linux monospace fonts (~2.25:1 cell height:width -> 9:4) */
+        if (view_w * 4 > view_h * 9) {
+            view_w = (view_h * 9) / 4;
         } else {
-            view_h = view_w / 2;
-            view_w = view_h * 2;
+            view_h = (view_w * 4) / 9;
+            view_w = (view_h * 9) / 4;
         }
     }
 
