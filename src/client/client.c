@@ -91,10 +91,10 @@ int run_security_test(const char *host, int port) {
 static void print_usage(const char *prog) {
     printf("Usage:\n");
     printf("  Interactive TUI : %s <host> <port> [--name NAME] [--team red|blue|yellow|green]\n", prog);
-    printf("  AI Stress Test  : %s <host> <port> --stress <20|100|1000|2000> [--duration <sec>] [--delay <ms>] [--fast]\n", prog);
+    printf("  Bot Stress Test : %s <host> <port> --stress <20|100|1000|2000> [--duration <sec>] [--delay <ms>] [--fast]\n", prog);
     printf("  Security Proof  : %s <host> <port> --test-security\n", prog);
     printf("\nOptions:\n");
-    printf("  --delay <ms>    : AI move interval in milliseconds (default: 80 ms; 0 = max load)\n");
+    printf("  --delay <ms>    : Bot move interval in milliseconds (default: 80 ms; 0 = max load)\n");
     printf("  --fast          : Shorthand for --delay 0 (unthrottled maximum throughput)\n");
 }
 

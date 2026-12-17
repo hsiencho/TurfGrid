@@ -17,8 +17,8 @@
 #define BOT_STACK_BYTES        (256 * 1024)
 
 /* 8 compass unit vectors: N, NE, E, SE, S, SW, W, NW */
-static const int AI_DX[RADAR_DIRS] = { 0,  1,  1,  1,  0, -1, -1, -1 };
-static const int AI_DY[RADAR_DIRS] = {-1, -1,  0,  1,  1,  1,  0, -1 };
+static const int BOT_DX[RADAR_DIRS] = { 0,  1,  1,  1,  0, -1, -1, -1 };
+static const int BOT_DY[RADAR_DIRS] = {-1, -1,  0,  1,  1,  1,  0, -1 };
 
 /* Deadlock-free start gate synchronizing up to 2000+ concurrent bot threads */
 typedef struct {
@@ -88,14 +88,14 @@ static void gate_arrive_and_wait(StartGate *gate) {
  *   comparing blank tile expansion (w_empty) vs. enemy territory capture (w_enemy)
  *   vs. redundant friendly overlap (-w_own), combined with momentum and position.
  */
-static void choose_ai_move(int thread_id, int cur_x, int cur_y,
-                           int *cur_dir, int step_idx, int scatter_steps,
-                           int has_radar,
-                           const uint8_t dir_empty[RADAR_DIRS],
-                           const uint8_t dir_enemy[RADAR_DIRS],
-                           int delay_ms,
-                           unsigned int *rng,
-                           int *out_dx, int *out_dy) {
+static void choose_bot_move(int thread_id, int cur_x, int cur_y,
+                            int *cur_dir, int step_idx, int scatter_steps,
+                            int has_radar,
+                            const uint8_t dir_empty[RADAR_DIRS],
+                            const uint8_t dir_enemy[RADAR_DIRS],
+                            int delay_ms,
+                            unsigned int *rng,
+                            int *out_dx, int *out_dy) {
     /* Role specialization per bot: Explorer / Raider / Balanced */
     int role    = thread_id % 3;
     int w_empty = (role == 0) ? 20 : ((role == 1) ? 14 : 17);
@@ -111,8 +111,8 @@ static void choose_ai_move(int thread_id, int cur_x, int cur_y,
             if (turn == 0) turn = 1;
             chosen_dir = (chosen_dir + turn + RADAR_DIRS) % RADAR_DIRS;
         }
-        int test_x = cur_x + AI_DX[chosen_dir] * 8;
-        int test_y = cur_y + AI_DY[chosen_dir] * 8;
+        int test_x = cur_x + BOT_DX[chosen_dir] * 8;
+        int test_y = cur_y + BOT_DY[chosen_dir] * 8;
         if (test_x < 10 || test_x >= MAP_W - 10 || test_y < 10 || test_y >= MAP_H - 10) {
             chosen_dir = (chosen_dir + 3 + (int)(rand_r(rng) % 3)) % RADAR_DIRS;
         }
@@ -140,10 +140,10 @@ static void choose_ai_move(int thread_id, int cur_x, int cur_y,
             else if (diff == 4) score -= 35;
 
             /* Self-position boundary awareness */
-            if (cur_x < 30 && AI_DX[d] < 0)          score -= 45;
-            if (cur_x > MAP_W - 31 && AI_DX[d] > 0)  score -= 45;
-            if (cur_y < 30 && AI_DY[d] < 0)          score -= 45;
-            if (cur_y > MAP_H - 31 && AI_DY[d] > 0)  score -= 45;
+            if (cur_x < 30 && BOT_DX[d] < 0)          score -= 45;
+            if (cur_x > MAP_W - 31 && BOT_DX[d] > 0)  score -= 45;
+            if (cur_y < 30 && BOT_DY[d] < 0)          score -= 45;
+            if (cur_y > MAP_H - 31 && BOT_DY[d] > 0)  score -= 45;
 
             /* Independent stochastic tie-breaker */
             score += (int)(rand_r(rng) % 28);
@@ -159,8 +159,8 @@ static void choose_ai_move(int thread_id, int cur_x, int cur_y,
     *cur_dir = chosen_dir;
     int step = (delay_ms >= 20) ? (1 + (int)(rand_r(rng) % 2))
                                 : (2 + (int)(rand_r(rng) % 2));
-    *out_dx  = AI_DX[chosen_dir] * step;
-    *out_dy  = AI_DY[chosen_dir] * step;
+    *out_dx  = BOT_DX[chosen_dir] * step;
+    *out_dy  = BOT_DY[chosen_dir] * step;
 }
 
 static void *bot_worker_thread(void *arg) {
@@ -185,7 +185,7 @@ static void *bot_worker_thread(void *arg) {
     uint8_t team = (uint8_t)((bot->thread_id % 4) + 1);
     PayloadLoginReq lreq;
     memset(&lreq, 0, sizeof(lreq));
-    snprintf(lreq.name, sizeof(lreq.name), "AI_%04d", bot->thread_id);
+    snprintf(lreq.name, sizeof(lreq.name), "BOT_%04d", bot->thread_id);
     lreq.pref_team = team;
     lreq.is_bot    = 1;
 
@@ -225,9 +225,9 @@ static void *bot_worker_thread(void *arg) {
         if (t0 >= end_ms) break;
 
         int dx = 0, dy = 0;
-        choose_ai_move(bot->thread_id, cur_x, cur_y, &cur_dir,
-                       step_idx++, scatter_steps, has_radar,
-                       dir_empty, dir_enemy, bot->delay_ms, &rng, &dx, &dy);
+        choose_bot_move(bot->thread_id, cur_x, cur_y, &cur_dir,
+                        step_idx++, scatter_steps, has_radar,
+                        dir_empty, dir_enemy, bot->delay_ms, &rng, &dx, &dy);
 
         PayloadMovePaint mreq;
         mreq.dx           = (int8_t)dx;
@@ -280,7 +280,7 @@ int run_stress_test(const char *host, int port, int num_threads, int duration_se
     printf("  TurfGrid High-Concurrency Multi-Threaded Stress Test Engine\n");
     printf("======================================================================\n");
     printf("  Target Server : %s:%d\n", host, port);
-    printf("  Concurrency   : %d AI Threads (Independent Weighted Local-Radar AI)\n", num_threads);
+    printf("  Concurrency   : %d Bot Threads (Independent Weighted Local-Radar Strategy)\n", num_threads);
     if (delay_ms > 0) {
         printf("  Duration      : %d seconds (Move Delay: %d ms/step)\n", duration_sec, delay_ms);
     } else {
@@ -348,7 +348,7 @@ int run_stress_test(const char *host, int port, int num_threads, int duration_se
     pthread_cond_broadcast(&gate.go_cv);
     pthread_mutex_unlock(&gate.mtx);
 
-    printf("[*] %d AI bots synchronized! Decentralized weighted territory war in progress...\n",
+    printf("[*] %d stress bots synchronized! Decentralized weighted territory war in progress...\n",
            gate.target_count);
 
     int      conn_ok_cnt   = 0;
