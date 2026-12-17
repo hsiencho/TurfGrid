@@ -265,6 +265,16 @@ static void render_frame(ClientUIContext *ctx) {
     if (view_w > max_box_w) view_w = max_box_w;
     if (view_h > max_box_h) view_h = max_box_h;
 
+    if (mode == 0) {
+        /* Lock 1:1 visual square aspect ratio (terminal char height ~= 2 * width) */
+        if (view_w > view_h * 2) {
+            view_w = view_h * 2;
+        } else {
+            view_h = view_w / 2;
+            view_w = view_h * 2;
+        }
+    }
+
     if (view_w < 20 || view_h < 8) {
         mvprintw(2, 2, "Terminal too small! Please enlarge window (current: %dx%d).", term_w, term_h);
         refresh();
